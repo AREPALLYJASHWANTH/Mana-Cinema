@@ -59,8 +59,16 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _notifications = MutableStateFlow<List<UserNotification>>(emptyList())
     val notifications: StateFlow<List<UserNotification>> = _notifications.asStateFlow()
+    private val _notificationsLoading = MutableStateFlow(true)
+    val notificationsLoading: StateFlow<Boolean> = _notificationsLoading.asStateFlow()
+    private val _notificationsError = MutableStateFlow<String?>(null)
+    val notificationsError: StateFlow<String?> = _notificationsError.asStateFlow()
+    private val notificationReadIds = MutableStateFlow<Set<String>>(emptySet())
     private val broadcastNotifications = MutableStateFlow<List<UserNotification>>(emptyList())
     private val targetedNotifications = MutableStateFlow<List<UserNotification>>(emptyList())
+    val unreadNotificationCount: StateFlow<Int> = notifications
+        .map { items -> items.count { !it.isRead } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), 0)
     private val _manaId = MutableStateFlow("")
     val manaId: StateFlow<String> = _manaId.asStateFlow()
 
@@ -76,6 +84,7 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     private fun publishNotifications() {
         _notifications.value = (broadcastNotifications.value + targetedNotifications.value)
             .distinctBy { it.id }
+            .map { it.copy(isRead = it.id in notificationReadIds.value) }
             .sortedByDescending { it.timestamp }
     }
 
@@ -392,6 +401,7 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
     private var banJob: kotlinx.coroutines.Job? = null
     private var subJob: kotlinx.coroutines.Job? = null
     private var userNotificationsJob: kotlinx.coroutines.Job? = null
+    private var notificationReadsJob: kotlinx.coroutines.Job? = null
 
     init {
         _isOffline.value = !hasValidatedInternet()
@@ -593,7 +603,11 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
      * home screen permanently empty.
      */
     fun startContentSync() {
-        if (_isOffline.value) return
+        if (_isOffline.value) {
+            _notificationsLoading.value = false
+            _notificationsError.value = "Notifications are unavailable while offline."
+            return
+        }
         // Movies and webseries reads are gated by auth != null in RTDB rules. If
         // anonymous sign-in hasn't completed (or was revoked), sign in first so
         // startContentSync doesn't silently no-op and leave the Home shell on a
@@ -605,6 +619,8 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         contentSyncJob?.cancel()
+        _notificationsLoading.value = true
+        _notificationsError.value = null
         _contentState.value = ContentState.Loading
         contentSyncJob = viewModelScope.launch {
             _isLoading.value = _movies.value.isEmpty()
@@ -683,8 +699,12 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     .catch { e ->
                         android.util.Log.e("MovieViewModel", "Notifications Firebase fetch failed", e)
+                        _notificationsLoading.value = false
+                        _notificationsError.value = userFacingMessage(e)
                     }
                     .collect { list ->
+                        _notificationsLoading.value = false
+                        _notificationsError.value = null
                         broadcastNotifications.value = list.filter { it.target != "specific" }
                         publishNotifications()
                     }
@@ -780,9 +800,36 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
                 if (!_isOffline.value) signInAnonymouslyAndSync()
             } else {
                 sharedPrefs.edit().putInt("firebase_auth_retry_count", 0).apply()
+                _notificationsLoading.value = false
+                _notificationsError.value = firebaseConnectionFailureMessage(e)
                 _contentState.value = ContentState.Error(
-                    "Unable to connect to Mana Cinema services. Check your connection and try again."
+                    firebaseConnectionFailureMessage(e)
                 )
+            }
+        }
+    }
+
+    /**
+     * Keep the connection screen actionable. Anonymous sign-in is required by
+     * the catalog rules; a disabled provider or rejected API key cannot be fixed
+     * by repeatedly retrying the same request.
+     */
+    private fun firebaseConnectionFailureMessage(error: Throwable): String {
+        val authError = error as? com.google.firebase.auth.FirebaseAuthException
+        return when (authError?.errorCode) {
+            "ERROR_OPERATION_NOT_ALLOWED" ->
+                "Firebase anonymous sign-in is disabled. Enable Authentication > Sign-in method > Anonymous for the Mana Cinema Firebase project, then retry."
+            "ERROR_INVALID_API_KEY", "ERROR_APP_NOT_AUTHORIZED" ->
+                "Firebase rejected this app's API key. Check FIREBASE_API_KEY and the key's Firebase Authentication API restrictions."
+            "ERROR_NETWORK_REQUEST_FAILED" ->
+                "Firebase sign-in could not reach the server. Check your internet connection, VPN/firewall settings, and retry."
+            "ERROR_TOO_MANY_REQUESTS" ->
+                "Firebase temporarily blocked sign-in attempts. Wait a little while, then retry."
+            else -> when (error) {
+                is com.google.firebase.FirebaseNetworkException ->
+                    "Firebase sign-in could not reach the server. Check your internet connection, VPN/firewall settings, and retry."
+                else ->
+                    "Firebase sign-in failed (${authError?.errorCode ?: error.javaClass.simpleName}). Check the Firebase project/API key and ensure Anonymous sign-in is enabled."
             }
         }
     }
@@ -830,7 +877,31 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         sharedPrefs.edit().putBoolean("is_guest_mode", true).apply()
         OneSignalManager.logout()
         observeUserSession()
+        observeUserSpecificData("guest_user")
         startContentSync()
+    }
+
+    fun markNotificationRead(notification: UserNotification) {
+        if (notification.isRead) return
+        val uid = _currentUserProfile.value?.uid.orEmpty()
+        if (uid.isBlank() || uid == "guest_user") return
+        viewModelScope.launch {
+            runCatching { repository.markNotificationRead(uid, notification.id) }
+                .onFailure {
+                    android.util.Log.e("MovieViewModel", "Unable to mark notification as read", it)
+                    _notificationsError.value = "Could not update read status. Check your connection and retry."
+                }
+        }
+    }
+
+    fun retryNotifications() {
+        startContentSync()
+        val uid = _currentUserProfile.value?.uid.orEmpty()
+        if (uid.isNotBlank() && uid != "guest_user" &&
+            FirebaseAuth.getInstance().currentUser?.uid == uid
+        ) {
+            observeUserSpecificData(uid)
+        }
     }
 
     // ------------------ PROFILE DATA MANAGERS ------------------
@@ -1239,6 +1310,10 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         banJob?.cancel()
         subJob?.cancel()
         userNotificationsJob?.cancel()
+        notificationReadsJob?.cancel()
+        targetedNotifications.value = emptyList()
+        notificationReadIds.value = emptySet()
+        publishNotifications()
         premiumReqJob?.cancel()
         deviceCheckJob?.cancel()
         if (uid.isEmpty() || uid == "guest_user") {
@@ -1270,9 +1345,23 @@ class MovieViewModel(application: Application) : AndroidViewModel(application) {
         }
         userNotificationsJob = viewModelScope.launch {
             repository.getUserNotifications(uid)
-                .catch { android.util.Log.e("MovieViewModel", "Targeted notifications failed", it) }
+                .catch {
+                    android.util.Log.e("MovieViewModel", "Targeted notifications failed", it)
+                    _notificationsError.value = userFacingMessage(it)
+                }
                 .collect { targeted ->
                     targetedNotifications.value = targeted
+                    publishNotifications()
+                }
+        }
+        notificationReadsJob = viewModelScope.launch {
+            repository.getNotificationReadIds(uid)
+                .catch {
+                    android.util.Log.e("MovieViewModel", "Notification read status failed", it)
+                    _notificationsError.value = userFacingMessage(it)
+                }
+                .collect { readIds ->
+                    notificationReadIds.value = readIds
                     publishNotifications()
                 }
         }

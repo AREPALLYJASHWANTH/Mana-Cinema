@@ -577,22 +577,27 @@ class MovieRepository(context: Context) {
                         val message = child.child("message").getValue(String::class.java) ?: ""
                         val icon = child.child("icon").getValue(String::class.java) ?: ""
                         val target = child.child("target").getValue(String::class.java) ?: "all"
-                        val timestamp = child.child("timestamp").getValue(Long::class.java) ?: 0L
+                        val timestamp = child.child("timestamp").getValue(Long::class.java)
+                            ?: child.child("createdAt").getValue(Long::class.java)
+                            ?: 0L
                         val imageUrl = child.child("imageUrl").getValue(String::class.java)
                             ?.takeIf { it.isNotBlank() }
                             ?: child.child("image").getValue(String::class.java)
                             ?: ""
                         val movieId = child.child("movieId").getValue(String::class.java) ?: ""
                         val moviePoster = child.child("moviePoster").getValue(String::class.java) ?: ""
-
-                        // The user panel is intentionally guest-only and has no sign-in
-                        // identity. Every notification created by the admin is therefore
-                        // treated as a broadcast for all app members. Keep targeting data
-                        // private and never expose recipient lists to the client.
+                        val sourceId = child.key.orEmpty()
+                        val storedContentType = child.child("targetContentType").getValue(String::class.java)
+                        val targetContentType = if (movieId.isNotBlank() &&
+                            (storedContentType.isNullOrBlank() || storedContentType == "general")
+                        ) "movie" else storedContentType ?: "general"
+                        val targetContentId = child.child("targetContentId").getValue(String::class.java)
+                            ?.takeIf { it.isNotBlank() } ?: movieId
 
                         list.add(
                             UserNotification(
-                                id = child.key ?: "",
+                                id = "broadcast_$sourceId",
+                                sourceId = sourceId,
                                 title = title,
                                 message = message,
                                 icon = icon,
@@ -600,8 +605,12 @@ class MovieRepository(context: Context) {
                                 movieId = movieId,
                                 moviePoster = moviePoster,
                                 target = target,
-                                targetEmails = emptyList(), // never expose targeting data to clients
-                                timestamp = timestamp
+                                targetEmails = emptyList(),
+                                timestamp = timestamp,
+                                targetContentType = targetContentType,
+                                targetContentId = targetContentId,
+                                targetScreen = child.child("targetScreen").getValue(String::class.java) ?: "home",
+                                actionLabel = child.child("actionLabel").getValue(String::class.java) ?: ""
                             )
                         )
                     } catch (e: Exception) {
@@ -632,17 +641,33 @@ class MovieRepository(context: Context) {
             override fun onDataChange(snapshot: DataSnapshot) {
                 trySend(snapshot.children.mapNotNull { child ->
                     val title = child.child("title").getValue(String::class.java) ?: return@mapNotNull null
+                    val sourceId = child.key.orEmpty()
+                    val movieId = child.child("movieId").getValue(String::class.java) ?: ""
                     UserNotification(
-                        id = "user_${child.key ?: ""}",
+                        id = "targeted_${uid}_$sourceId",
+                        sourceId = sourceId,
                         title = title,
                         message = child.child("message").getValue(String::class.java) ?: "",
                         icon = child.child("icon").getValue(String::class.java) ?: "",
-                        imageUrl = child.child("imageUrl").getValue(String::class.java) ?: "",
-                        movieId = child.child("movieId").getValue(String::class.java) ?: "",
+                        imageUrl = child.child("imageUrl").getValue(String::class.java)
+                            ?.takeIf { it.isNotBlank() }
+                            ?: child.child("image").getValue(String::class.java)
+                            ?: "",
+                        movieId = movieId,
                         moviePoster = child.child("moviePoster").getValue(String::class.java) ?: "",
                         target = "specific",
                         targetEmails = emptyList(),
-                        timestamp = child.child("timestamp").getValue(Long::class.java) ?: 0L
+                        timestamp = child.child("timestamp").getValue(Long::class.java)
+                            ?: child.child("createdAt").getValue(Long::class.java)
+                            ?: 0L,
+                        targetContentType = child.child("targetContentType").getValue(String::class.java)
+                            ?.takeUnless { it == "general" && movieId.isNotBlank() }
+                            ?: if (movieId.isNotBlank()) "movie" else "general",
+                        targetContentId = child.child("targetContentId").getValue(String::class.java)
+                            ?.takeIf { it.isNotBlank() } ?: movieId,
+                        targetScreen = child.child("targetScreen").getValue(String::class.java) ?: "home",
+                        actionLabel = child.child("actionLabel").getValue(String::class.java) ?: "",
+                        isTargeted = true
                     )
                 }.sortedByDescending { it.timestamp })
             }
@@ -650,6 +675,38 @@ class MovieRepository(context: Context) {
         }
         ref.addValueEventListener(listener)
         awaitClose { ref.removeEventListener(listener) }
+    }
+
+    fun getNotificationReadIds(uid: String): Flow<Set<String>> = callbackFlow {
+        val db = dbInstance
+        if (db == null || uid.isBlank() || uid == "guest_user") {
+            trySend(emptySet())
+            close()
+            return@callbackFlow
+        }
+        val ref = db.getReference("users").child(uid).child("notification_reads")
+        val listener = object : ValueEventListener {
+            override fun onDataChange(snapshot: DataSnapshot) {
+                trySend(snapshot.children.mapNotNull { child ->
+                    child.key?.takeIf { child.child("isRead").getValue(Boolean::class.java) == true }
+                }.toSet())
+            }
+
+            override fun onCancelled(error: DatabaseError) {
+                close(error.toException())
+            }
+        }
+        ref.addValueEventListener(listener)
+        awaitClose { ref.removeEventListener(listener) }
+    }
+
+    suspend fun markNotificationRead(uid: String, notificationId: String) {
+        require(uid.isNotBlank() && uid != "guest_user")
+        require(notificationId.isNotBlank())
+        val db = dbInstance ?: error("Firebase Realtime Database is unavailable")
+        db.getReference("users").child(uid).child("notification_reads").child(notificationId)
+            .setValue(mapOf("isRead" to true, "readAt" to System.currentTimeMillis()))
+            .await()
     }
 
     // ------------------ MOVIE REQUEST (fixed: guest support) ------------------

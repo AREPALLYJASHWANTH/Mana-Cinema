@@ -803,11 +803,16 @@ fun MainAppContainer(
                         onBack = { navigationStack.removeAt(navigationStack.size - 1) }
                     )
 
-                    Screen.NOTIFICATIONS -> NotificationsScreen(viewModel, onMovieClick = { movie ->
-                        navigationStack.add(NavigationState(Screen.DETAIL, movie = movie))
-                    }, onBack = {
-                        navigationStack.removeAt(navigationStack.size - 1)
-                    })
+                    Screen.NOTIFICATIONS -> NotificationsScreen(
+                        viewModel = viewModel,
+                        onMovieClick = { movie ->
+                            navigationStack.add(NavigationState(Screen.DETAIL, movie = movie))
+                        },
+                        onSeriesClick = { series ->
+                            navigationStack.add(NavigationState(Screen.SERIES_DETAIL, webSeries = series))
+                        },
+                        onBack = { navigationStack.removeAt(navigationStack.size - 1) }
+                    )
 
                     Screen.MOVIE_REQUEST -> MovieRequestScreen(viewModel, onBack = {
                         navigationStack.removeAt(navigationStack.size - 1)
@@ -1101,6 +1106,7 @@ fun HomeScreen(
 ) {
     val strings = LocalAppStrings.current
     val notifications by viewModel.notifications.collectAsState()
+    val unreadNotificationCount by viewModel.unreadNotificationCount.collectAsState()
     val activeProfile by viewModel.activeProfile.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
@@ -1135,7 +1141,7 @@ fun HomeScreen(
             CompactHomeTopBar(
                 searchLabel = strings.search,
                 notificationLabel = strings.notifications,
-                hasNotifications = notifications.isNotEmpty(),
+                unreadCount = unreadNotificationCount,
                 onSearchClick = onSearchClick,
                 onNotificationsClick = onNotificationsClick
             )
@@ -1653,7 +1659,7 @@ fun SeriesScreen(
 private fun CompactHomeTopBar(
     searchLabel: String,
     notificationLabel: String,
-    hasNotifications: Boolean,
+    unreadCount: Int,
     onSearchClick: () -> Unit,
     onNotificationsClick: () -> Unit
 ) {
@@ -1702,14 +1708,24 @@ private fun CompactHomeTopBar(
                 ) {
                     Icon(Icons.Default.Notifications, contentDescription = notificationLabel, tint = Color.White, modifier = Modifier.size(22.dp))
                 }
-                if (hasNotifications) {
+                if (unreadCount > 0) {
                     Box(
                         modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primary)
                             .align(Alignment.TopEnd)
-                    )
+                            .offset(x = (-1).dp, y = 1.dp)
+                            .defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
+                            .background(MaterialTheme.colorScheme.primary)
+                            .clip(CircleShape)
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (unreadCount > 99) "99+" else unreadCount.toString(),
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }
@@ -3663,11 +3679,16 @@ private fun SeriesRecommendationRow(
 fun NotificationsScreen(
     viewModel: MovieViewModel,
     onMovieClick: (Movie) -> Unit,
+    onSeriesClick: (WebSeries) -> Unit,
     onBack: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val notifications by viewModel.notifications.collectAsState()
     val movies by viewModel.movies.collectAsState()
+    val series by viewModel.webSeries.collectAsState()
+    val isLoading by viewModel.notificationsLoading.collectAsState()
+    val error by viewModel.notificationsError.collectAsState()
+    val context = LocalContext.current
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3679,48 +3700,115 @@ fun NotificationsScreen(
 
         Spacer(modifier = Modifier.height(24.dp))
 
-        if (notifications.isEmpty()) {
+        if (isLoading && notifications.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            }
+        } else if (error != null && notifications.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(error.orEmpty(), color = Color.LightGray)
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { viewModel.retryNotifications() }) { Text("Retry") }
+            }
+        } else if (notifications.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(strings.noNotifications, color = Color.Gray)
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (error != null) {
+                    item(key = "notification_error") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(error.orEmpty(), color = Color.LightGray, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { viewModel.retryNotifications() }) { Text("Retry") }
+                        }
+                    }
+                }
                 items(notifications, key = { it.id.ifBlank { it.hashCode().toString() } }) { item ->
+                    var imageFailed by remember(item.id) { mutableStateOf(false) }
                     Card(
-                         modifier = Modifier
-                             .fillMaxWidth()
-                             .clickable(enabled = item.movieId.isNotBlank()) {
-                                 movies.firstOrNull { it.id == item.movieId }?.let(onMovieClick)
-                             },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                viewModel.markNotificationRead(item)
+                                val contentId = item.targetContentId.ifBlank { item.movieId }
+                                val contentType = item.targetContentType.lowercase()
+                                val opened = when (contentType) {
+                                    "movie" -> movies.firstOrNull { it.id == contentId }?.let {
+                                        onMovieClick(it)
+                                        true
+                                    } ?: false
+                                    "series", "web_series", "webseries", "season", "episode" ->
+                                        series.firstOrNull { it.id == contentId }?.let {
+                                            onSeriesClick(it)
+                                            true
+                                        } ?: false
+                                    "anime" -> {
+                                        movies.firstOrNull { it.id == contentId }?.let {
+                                            onMovieClick(it)
+                                            true
+                                        } ?: (series.firstOrNull { it.id == contentId }?.let {
+                                            onSeriesClick(it)
+                                            true
+                                        } ?: false)
+                                    }
+                                    else -> false
+                                }
+                                if (contentType != "general" && !opened) {
+                                    Toast.makeText(context, "This content is no longer available.", Toast.LENGTH_SHORT).show()
+                                }
+                            },
                         shape = RoundedCornerShape(8.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(16.dp),
-                            verticalAlignment = Alignment.Top
-                        ) {
-                            if (item.icon.isNotEmpty()) {
+                        Column {
+                            if (item.imageUrl.isNotBlank() && !imageFailed) {
                                 AsyncImage(
-                                    model = item.icon,
-                                    contentDescription = null,
+                                    model = item.imageUrl,
+                                    contentDescription = item.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(Color.DarkGray)
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                                        .background(Color.DarkGray),
+                                    onError = { imageFailed = true }
                                 )
-                                Spacer(modifier = Modifier.width(12.dp))
                             }
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(item.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Text(item.message, color = Color.LightGray, fontSize = 13.sp)
-                                if (item.timestamp > 0L) {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Text(
-                                        java.text.SimpleDateFormat("dd MMM yyyy, HH:mm", java.util.Locale.getDefault()).format(java.util.Date(item.timestamp)),
-                                        color = Color.Gray,
-                                        fontSize = 11.sp
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(item.title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(item.message, color = Color.LightGray, fontSize = 13.sp)
+                                    if (item.timestamp > 0L) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            java.text.SimpleDateFormat("dd MMM yyyy, HH:mm", java.util.Locale.getDefault()).format(java.util.Date(item.timestamp)),
+                                            color = Color.Gray,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                    if (item.actionLabel.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        Text(item.actionLabel, color = MaterialTheme.colorScheme.primary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                if (!item.isRead) {
+                                    Spacer(Modifier.width(10.dp))
+                                    Box(
+                                        Modifier.padding(top = 3.dp).size(9.dp)
+                                            .background(MaterialTheme.colorScheme.primary, CircleShape)
                                     )
                                 }
                             }

@@ -250,6 +250,7 @@ data class MovieRequest(
 
 data class UserNotification(
     val id: String = "",
+    val sourceId: String = "",
     val title: String = "",
     val message: String = "",
     val icon: String = "",
@@ -261,7 +262,13 @@ data class UserNotification(
     val moviePoster: String = "",
     val target: String = "all",          // "all" or "specific"
     val targetEmails: List<String> = emptyList(),
-    val timestamp: Long = 0L
+    val timestamp: Long = 0L,
+    val targetContentType: String = "general",
+    val targetContentId: String = "",
+    val targetScreen: String = "home",
+    val actionLabel: String = "",
+    val isTargeted: Boolean = false,
+    val isRead: Boolean = false
 )
 
 data class MovieProfile(
