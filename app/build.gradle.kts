@@ -19,8 +19,9 @@ val secretProps = Properties().apply {
         if (f.exists()) f.inputStream().use { load(it) }
     }
 }
-val firebaseApiKey: String = secretProps.getProperty("FIREBASE_API_KEY")
-    ?: System.getenv("FIREBASE_API_KEY")
+// Environment wins so CI secrets are not overridden by a checked-in placeholder.
+val firebaseApiKey: String = System.getenv("FIREBASE_API_KEY")?.takeIf { it.isNotBlank() }
+    ?: secretProps.getProperty("FIREBASE_API_KEY")
     ?: ""
 
 if (firebaseApiKey.isBlank()) {
