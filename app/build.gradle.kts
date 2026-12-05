@@ -41,6 +41,17 @@ val releaseKeyPassword: String = secretProps.getProperty("RELEASE_KEY_PASSWORD")
 val hasReleaseKeystore: Boolean = releaseStoreFile.isNotBlank() && releaseStorePassword.isNotBlank()
     && releaseKeyAlias.isNotBlank() && releaseKeyPassword.isNotBlank() && rootProject.file(releaseStoreFile).exists()
 
+// In CI the release tag (v1.2.3) becomes the APK version, so every release is
+// installable as an update. Local builds without RELEASE_TAG keep 1.0 / 1.
+val releaseVersionName: String = System.getenv("RELEASE_TAG")
+    ?.trim()?.removePrefix("v")?.takeIf { it.isNotBlank() } ?: "1.0"
+val releaseVersionParts = releaseVersionName.substringBefore("-").split(".")
+val releaseVersionCode: Int = releaseVersionParts.getOrNull(0)?.toIntOrNull()?.let { major ->
+    val minor = releaseVersionParts.getOrNull(1)?.toIntOrNull() ?: 0
+    val patch = releaseVersionParts.getOrNull(2)?.toIntOrNull() ?: 0
+    major * 10000 + minor * 100 + patch
+} ?: 1
+
 tasks.configureEach {
     if (name.contains("Release", ignoreCase = true) && name.startsWith("assemble")) {
         doFirst {
@@ -70,8 +81,8 @@ android {
         applicationId = "com.manacinema.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
